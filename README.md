@@ -1,6 +1,6 @@
 # tts-stt
 
-Two small command-line tools. `speak.py` turns text into an mp3 with ElevenLabs. `listen.py` turns an audio file into text with Whisper. Each prints its result on stdout, so another program can call it and capture the output. A few more scripts play audio in a Discord voice channel.
+Two small command-line tools. `speak.py` turns text into an mp3 with Gemini text-to-speech. `listen.py` turns an audio file into text with Whisper. Each prints its result on stdout, so another program can call it and capture the output. A few more scripts play audio in a Discord voice channel.
 
 ```bash
 $ python speak.py "Hello there"
@@ -14,19 +14,19 @@ Hello there.
 |---|---|
 | `speak.py` | Text to an mp3 in `output/`. Prints the path. |
 | `listen.py` | Audio file to a transcript. Prints the text. |
-| `list_voices.py` | Lists the voices on your ElevenLabs account. Takes an optional keyword to filter by. |
+| `list_voices.py` | Lists the Gemini voices. Takes an optional keyword to filter by, such as an accent or a language. |
 | `voice_play.py` | Plays an mp3 in the voice channel a chosen Discord user is in. |
 | `voice_mode.py` | Pairs text channels with voice channels and speaks into them when an allowed person is there. |
 
 ## Setup
 
-You need Python 3.10 or newer, an ElevenLabs API key, and `ffmpeg` on the `PATH`. `speak.py` uses ffmpeg to change the tempo, and the Discord scripts use it to play audio.
+You need Python 3.10 or newer, a Gemini API key, and `ffmpeg` on the `PATH`. `speak.py` uses ffmpeg to encode the mp3 and change the tempo, and the Discord scripts use it to play audio.
 
 ```bash
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-cp env.example .env   # then fill in ELEVENLABS_API_KEY
+cp env.example .env   # then fill in GEMINI_API_KEY
 ```
 
 `listen.py` also needs a transcriber: a running [whisper-service](https://github.com/jeffbai996/whisper-service), or the `whisper` command (`brew install openai-whisper` on a Mac, `pip3 install openai-whisper` on Linux).
@@ -34,13 +34,13 @@ cp env.example .env   # then fill in ELEVENLABS_API_KEY
 ## Usage
 
 ```bash
-python speak.py "Some text" --voice <voice_id> --model <model_id>
+python speak.py "Some text" --voice <voice_name> --model <model>
 python listen.py /path/to/audio.ogg --model base --language en
-python list_voices.py scottish
+python list_voices.py glasgow
 python voice_play.py /path/to/file.mp3 --user-id <discord_user_id>
 ```
 
-By default `speak.py` uses a Scottish voice and puts `[Scottish accent]` in front of English text, so set `TTS_VOICE_ID` and `TTS_ACCENT_TAG` for a voice of your own. An empty tag turns it off. Text that is more than 30% Chinese gets no tag, and uses `TTS_VOICE_ID_ZH` if that is set.
+By default `speak.py` uses the `puck` voice, so set `TTS_VOICE` for a voice of your own. Every voice speaks every language, and the accent comes from the voice, so pick a regional one with `list_voices.py`. Text that is more than 30% Chinese uses `TTS_VOICE_ZH` if that is set.
 
 `listen.py` tries a resident whisper server first, because loading a model costs seconds on every clip and a running server has already paid that. It sends the server the path of the file, not the audio, so the server must be on the same machine. If nothing answers, it runs the `whisper` command. A server that is down costs time but never a transcript. Set `STT_SERVICE_URL=` to nothing to always use the command. `--model` only affects the command, which writes into `transcripts/` and cleans up after each run.
 
@@ -57,7 +57,7 @@ python voice_mode.py play <text_channel_id> <mp3>     # join the paired channel,
 python voice_mode.py say <text_channel_id> "text"     # synthesize and play, with no mp3 file
 ```
 
-Every command prints one JSON object. `play` and `say` check who is in the channel again just before they join, so an old `check` cannot send the bot into an empty room. Discord allows a bot one voice connection per server, and a second would cut the first off mid-sentence, so calls for the same channel take a file lock and wait their turn. `say` downloads the audio while the bot connects and plays it from memory once the download finishes, because a live stream stuttered whenever a chunk came late. It needs `TTS_VOICE_ID` in `.env`, or `--voice`.
+Every command prints one JSON object. `play` and `say` check who is in the channel again just before they join, so an old `check` cannot send the bot into an empty room. Discord allows a bot one voice connection per server, and a second would cut the first off mid-sentence, so calls for the same channel take a file lock and wait their turn. `say` synthesizes the audio while the bot connects and plays it from memory once the download finishes, because a live stream stuttered whenever a chunk came late. It uses `TTS_VOICE` from `.env` unless `--voice` names another.
 
 The config is a local JSON file, gitignored:
 
@@ -76,12 +76,10 @@ Settings live in `.env`, and `env.example` lists the common ones. Each instance 
 
 | Variable | Default | What it sets |
 |---|---|---|
-| `ELEVENLABS_API_KEY` | none | Required for speech |
-| `TTS_VOICE_ID`, `TTS_VOICE_ID_ZH` | a Scottish voice, none | The voice, and the one for mostly Chinese text |
-| `TTS_MODEL`, `TTS_MODEL_VC` | `eleven_v3` | The model for `speak.py`, and for `voice_mode.py say` |
-| `TTS_ACCENT_TAG` | `[Scottish accent]` | Added in front of English text |
+| `GEMINI_API_KEY` | none | Required for speech |
+| `TTS_VOICE`, `TTS_VOICE_ZH` | `puck`, none | The voice, and the one for mostly Chinese text |
+| `TTS_MODEL` | `gemini-3.8-flash-tts` | The model. `gemini-3.8-flash-lite-tts` is faster and cheaper. |
 | `TTS_SPEED` | `1.05` | Tempo, applied with ffmpeg |
-| `TTS_STABILITY`, `TTS_SIMILARITY`, `TTS_STYLE` | `0.35`, `0.85`, `0.60` | ElevenLabs voice settings |
 | `STT_MODEL`, `STT_LANGUAGE` | `base`, `en` | Whisper model and language code |
 | `STT_OUTPUT_DIR` | `transcripts/` | Scratch folder for the `whisper` command |
 | `STT_SERVICE_URL`, `STT_SERVICE_TIMEOUT` | `http://127.0.0.1:8771`, `300` | The resident server, and seconds to wait for it |
@@ -90,10 +88,10 @@ Settings live in `.env`, and `env.example` lists the common ones. Each instance 
 ## Tests
 
 ```bash
-ELEVENLABS_API_KEY=test python -m pytest -m "not slow"
+python -m pytest -m "not slow"
 ```
 
-`speak.py` refuses to load without a key, so tests need one set, but any value will do. The slow test runs the real `whisper` command.
+The tests use a fake Gemini client and need no key. The slow test runs the real `whisper` command.
 
 ## License
 

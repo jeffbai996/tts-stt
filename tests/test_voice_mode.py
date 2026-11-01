@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from voice_mode import VoiceModeConfig, allowlisted_present, vc_tts_request, resolve_config_path
+from voice_mode import VoiceModeConfig, allowlisted_present, resolve_config_path
 import voice_mode
 
 
@@ -98,23 +98,25 @@ def test_allowlisted_present_false_when_vc_empty():
     assert allowlisted_present(set(), {111, 222}) is False
 
 
-def test_vc_tts_request_uses_stream_endpoint_and_v3_default(monkeypatch):
-    monkeypatch.delenv("TTS_MODEL_VC", raising=False)
-    url, headers, payload = vc_tts_request("hi", "voice123", "key456")
-    assert url.endswith("/voice123/stream")
-    assert headers["xi-api-key"] == "key456"
-    assert payload["model_id"] == "eleven_v3"
+def test_say_audio_is_synthesized_into_memory():
+    calls = []
+
+    def fake_synth(text, voice):
+        calls.append((text, voice))
+        return b"RIFFwav"
+
+    thread, buf, errors = voice_mode._start_tts_stream("hello", "sulafat", synth=fake_synth)
+    thread.join(5)
+    assert calls == [("hello", "sulafat")]
+    assert buf.getvalue() == b"RIFFwav"
+    assert errors == []
 
 
-def test_vc_tts_request_payload_has_no_speed_key(monkeypatch):
-    # v3 doesn't honor `speed` and it degrades naturalness — tempo is applied
-    # at playback via ffmpeg atempo, so the synthesis payload must stay clean
-    monkeypatch.setenv("TTS_SPEED", "1.1")
-    _, _, payload = vc_tts_request("hi", "v", "k")
-    assert "speed" not in payload["voice_settings"]
+def test_failed_synthesis_leaves_an_empty_buffer_and_the_reason():
+    def failing_synth(text, voice):
+        raise RuntimeError("Gemini TTS error: 402 credits are depleted")
 
-
-def test_vc_tts_request_model_env_override(monkeypatch):
-    monkeypatch.setenv("TTS_MODEL_VC", "eleven_turbo_v2_5")
-    _, _, payload = vc_tts_request("hi", "v", "k")
-    assert payload["model_id"] == "eleven_turbo_v2_5"
+    thread, buf, errors = voice_mode._start_tts_stream("hello", "puck", synth=failing_synth)
+    thread.join(5)
+    assert buf.tell() == 0
+    assert errors == ["Gemini TTS error: 402 credits are depleted"]

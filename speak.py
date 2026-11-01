@@ -1,43 +1,35 @@
 """
-tts-stt — text → ElevenLabs → mp3 file path.
+tts-stt — text → Gemini TTS → mp3 file path.
 
 Usage:
     python speak.py "Hello there"
-    python speak.py "Some text" --voice <voice_id>
+    python speak.py "Some text" --voice <voice_name>
 
 Returns the path to the generated mp3 on stdout (so callers can grab it).
 """
+import io
 import os
 import sys
+import wave
 import argparse
 import tempfile
 import subprocess
-import requests
 import logging
 from dotenv import load_dotenv
 
 load_dotenv()
 
-API_KEY = os.getenv("ELEVENLABS_API_KEY")
-if not API_KEY:
-    raise RuntimeError("ELEVENLABS_API_KEY not set in .env")
-
 # Voice config via .env — different instances can have different voices.
-# Default below points at a Scottish-accent voice; override TTS_VOICE_ID per instance.
-DEFAULT_VOICE_ID = os.getenv("TTS_VOICE_ID", "m99arlGCGHhMIOwh8bGc")
+# Names come from `python list_voices.py`; prebuilt voices speak any language.
+DEFAULT_VOICE    = os.getenv("TTS_VOICE", "puck")
 # Optional Chinese voice — auto-selected when text is majority-CJK
-DEFAULT_VOICE_ID_ZH = os.getenv("TTS_VOICE_ID_ZH")
-DEFAULT_MODEL    = os.getenv("TTS_MODEL", "eleven_v3")
-# Set TTS_ACCENT_TAG="" in .env to disable accent tagging (e.g. for American voices)
-ACCENT_TAG       = os.getenv("TTS_ACCENT_TAG", "[Scottish accent]")
+DEFAULT_VOICE_ZH = os.getenv("TTS_VOICE_ZH")
+DEFAULT_MODEL    = os.getenv("TTS_MODEL", "gemini-3.8-flash-tts")
 # Playback speed multiplier applied via ffmpeg after generation (1.0 = no change)
 TTS_SPEED        = float(os.getenv("TTS_SPEED", "1.05"))
-# Per-instance voice synthesis tuning. Defaults are a balanced baseline;
-# override in instance .env to push toward unhinged (low stability + high
-# style) or measured (high stability + low style).
-TTS_STABILITY    = float(os.getenv("TTS_STABILITY", "0.35"))
-TTS_SIMILARITY   = float(os.getenv("TTS_SIMILARITY", "0.85"))
-TTS_STYLE        = float(os.getenv("TTS_STYLE", "0.60"))
+# Gemini TTS returns 24 kHz mono 16-bit audio; the MIME type names the rate
+# when the body is bare PCM.
+DEFAULT_RATE     = 24000
 
 
 def _is_cjk(text: str, threshold: float = 0.3) -> bool:
@@ -46,7 +38,7 @@ def _is_cjk(text: str, threshold: float = 0.3) -> bool:
     if not chars:
         return False
     # CJK Unified Ideographs + common CJK ranges
-    cjk = sum(1 for c in chars if '\u4e00' <= c <= '\u9fff' or '\u3400' <= c <= '\u4dbf')
+    cjk = sum(1 for c in chars if '一' <= c <= '鿿' or '㐀' <= c <= '䶿')
     return (cjk / len(chars)) > threshold
 
 OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "output")
@@ -56,73 +48,93 @@ logging.basicConfig(level=logging.WARNING)
 log = logging.getLogger(__name__)
 
 
-def synthesize(text: str, voice_id: str = DEFAULT_VOICE_ID, model: str = DEFAULT_MODEL) -> str:
+def as_wav(data: bytes, mime_type: str | None) -> bytes:
+    """Return the audio as a WAV file. The 3.8 models already send WAV; older
+    ones sent bare 16-bit PCM with the rate in the MIME type, which ffmpeg
+    cannot identify without a header."""
+    if data[:4] == b"RIFF":
+        return data
+    rate = DEFAULT_RATE
+    for param in (mime_type or "").split(";"):
+        key, _, value = param.strip().partition("=")
+        if key == "rate" and value.isdigit():
+            rate = int(value)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(data)
+    return buf.getvalue()
+
+
+def _client():
+    from google import genai
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY not set in .env")
+    return genai.Client(api_key=api_key)
+
+
+def synthesize_wav(text: str, voice: str = DEFAULT_VOICE, model: str = DEFAULT_MODEL, client=None) -> bytes:
+    """Convert text to speech. Returns the audio as WAV bytes."""
+    from google.genai import types
+    client = client or _client()
+    try:
+        resp = client.models.generate_content(
+            model=model,
+            contents=text,
+            config=types.GenerateContentConfig(
+                response_modalities=["AUDIO"],
+                speech_config=types.SpeechConfig(
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice))),
+            ),
+        )
+        inline = resp.candidates[0].content.parts[0].inline_data
+    except Exception as e:
+        raise RuntimeError(f"Gemini TTS error: {e}") from e
+    return as_wav(inline.data, getattr(inline, "mime_type", None))
+
+
+def synthesize(text: str, voice: str = DEFAULT_VOICE, model: str = DEFAULT_MODEL, client=None) -> str:
     """Convert text to speech. Returns absolute path to the mp3 file."""
     # Auto-swap to Chinese voice if text is majority-CJK and caller didn't override
-    is_zh = _is_cjk(text)
-    if is_zh and voice_id == DEFAULT_VOICE_ID and DEFAULT_VOICE_ID_ZH:
-        voice_id = DEFAULT_VOICE_ID_ZH
+    if _is_cjk(text) and voice == DEFAULT_VOICE and DEFAULT_VOICE_ZH:
+        voice = DEFAULT_VOICE_ZH
 
-    # Prepend accent tag if not already present — skip for CJK (accent tags are English-only)
-    if ACCENT_TAG and not is_zh and not text.lstrip().startswith("["):
-        text = f"{ACCENT_TAG} {text}"
+    wav = synthesize_wav(text, voice=voice, model=model, client=client)
 
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
-    headers = {
-        "xi-api-key": API_KEY,
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "text": text,
-        "model_id": model,
-        "voice_settings": {
-            "stability": TTS_STABILITY,
-            "similarity_boost": TTS_SIMILARITY,
-            "style": TTS_STYLE,
-            "use_speaker_boost": True,
-        },
-    }
-
-    resp = requests.post(url, headers=headers, json=payload)
-    try:
-        resp.raise_for_status()
-    except requests.exceptions.HTTPError as e:
-        raise RuntimeError(f"ElevenLabs API error: {resp.text}") from e
-
-    # Write raw ElevenLabs output to a temp file
-    fd, raw_path = tempfile.mkstemp(suffix=".mp3", dir=OUTPUT_DIR)
+    fd, wav_path = tempfile.mkstemp(suffix=".wav", dir=OUTPUT_DIR)
     with os.fdopen(fd, "wb") as f:
-        f.write(resp.content)
-
-    # Apply speed adjustment via ffmpeg (atempo filter, quality-preserving)
-    if TTS_SPEED != 1.0:
-        fd2, final_path = tempfile.mkstemp(suffix=".mp3", dir=OUTPUT_DIR)
-        os.close(fd2)
-        try:
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", raw_path, "-filter:a", f"atempo={TTS_SPEED}", final_path],
-                check=True, capture_output=True,
-            )
-            return final_path
-        except subprocess.CalledProcessError as e:
-            if os.path.exists(final_path):
-                os.remove(final_path)
-            raise RuntimeError(f"ffmpeg failed: {e.stderr.decode()}") from e
-        finally:
-            if os.path.exists(raw_path):
-                os.remove(raw_path)
-
-    return raw_path
+        f.write(wav)
+    fd2, mp3_path = tempfile.mkstemp(suffix=".mp3", dir=OUTPUT_DIR)
+    os.close(fd2)
+    # Encode to mp3 for Discord attachments, applying the tempo in the same
+    # pass (atempo preserves pitch).
+    tempo = ["-filter:a", f"atempo={TTS_SPEED}"] if TTS_SPEED != 1.0 else []
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", wav_path, *tempo, "-codec:a", "libmp3lame", "-q:a", "4", mp3_path],
+            check=True, capture_output=True,
+        )
+    except subprocess.CalledProcessError as e:
+        if os.path.exists(mp3_path):
+            os.remove(mp3_path)
+        raise RuntimeError(f"ffmpeg failed: {e.stderr.decode()}") from e
+    finally:
+        os.remove(wav_path)
+    return mp3_path
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="tts-stt speak")
     parser.add_argument("text", nargs="+", help="Text to synthesize")
-    parser.add_argument("--voice", default=DEFAULT_VOICE_ID, help="ElevenLabs voice ID")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="ElevenLabs model ID")
+    parser.add_argument("--voice", default=DEFAULT_VOICE, help="Gemini voice name")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="Gemini TTS model")
     args = parser.parse_args()
 
     text = " ".join(args.text)
-    path = synthesize(text, voice_id=args.voice, model=args.model)
+    path = synthesize(text, voice=args.voice, model=args.model)
     # Print ONLY the path — callers can capture this cleanly
     print(path)

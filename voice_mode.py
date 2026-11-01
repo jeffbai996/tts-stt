@@ -213,69 +213,40 @@ def make_play(cfg: VoiceModeConfig, text_channel_id: int, mp3_path: str):
     return play
 
 
-def vc_tts_request(text: str, voice_id: str, api_key: str) -> tuple:
-    """Build (url, headers, payload) for the streaming VC synthesis request.
+def _start_tts_stream(text: str, voice: str, synth=None):
+    """Synthesize the reply into memory from a worker thread.
 
-    Pure so it's testable. Default model is v3: Flash/Turbo cut seconds of
-    synthesis time but render a generic voice instead of the assigned one
-    (in an A/B test, an accented voice lost its accent entirely on Flash). Since the clip downloads in parallel with the voice handshake,
-    v3's slower render mostly hides behind the connect anyway.
-
-    The payload mirrors speak.py's known-good settings exactly — no `speed`
-    key: v3 doesn't honor it properly and it audibly degraded naturalness
-    (A/B'd 2026-06-11). Tempo is applied at playback via ffmpeg atempo
-    instead, same as speak.py always did.
-    """
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream"
-    headers = {"xi-api-key": api_key, "Content-Type": "application/json"}
-    payload = {
-        "text": text,
-        "model_id": os.getenv("TTS_MODEL_VC", "eleven_v3"),
-        "voice_settings": {
-            "stability": float(os.getenv("TTS_STABILITY", "0.35")),
-            "similarity_boost": float(os.getenv("TTS_SIMILARITY", "0.85")),
-            "style": float(os.getenv("TTS_STYLE", "0.60")),
-            "use_speaker_boost": True,
-        },
-    }
-    return url, headers, payload
-
-
-def _start_tts_stream(text: str, voice_id: str):
-    """Download ElevenLabs audio into memory from a worker thread.
-
-    Runs concurrently with the Discord voice handshake, which is the slow part
-    — Flash renders a short reply faster than the gateway connects, so playback
-    waits on neither. The clip is fully buffered before play: feeding a live
-    pipe to ffmpeg caused audible stutter whenever a chunk arrived late
-    (discord.py consumes fixed 20ms frames and can't tolerate gaps).
-    Returns (thread, buffer); empty buffer after join = synthesis failed.
+    Runs concurrently with the Discord voice handshake, which is the slow part,
+    so a short reply is usually ready before the bot has joined. The clip is
+    fully buffered before play: feeding a live pipe to ffmpeg caused audible
+    stutter whenever a chunk arrived late (discord.py consumes fixed 20ms
+    frames and can't tolerate gaps).
+    Returns (thread, buffer, errors); an empty buffer after join means synthesis
+    failed, and errors holds the reason.
     """
     import io
     import threading
-    import requests
 
-    url, headers, payload = vc_tts_request(text, voice_id, os.getenv("ELEVENLABS_API_KEY", ""))
+    if synth is None:
+        from speak import synthesize_wav as synth
     buf = io.BytesIO()
+    errors: list[str] = []
 
     def pump() -> None:
         try:
-            with requests.post(url, headers=headers, json=payload, stream=True, timeout=30) as resp:
-                resp.raise_for_status()
-                for chunk in resp.iter_content(chunk_size=8192):
-                    if chunk:
-                        buf.write(chunk)
+            buf.write(synth(text, voice=voice))
         except Exception as e:
-            log.warning("tts stream failed: %s", e)
+            log.warning("tts synthesis failed: %s", e)
+            errors.append(str(e))
 
     t = threading.Thread(target=pump, daemon=True)
     t.start()
-    return t, buf
+    return t, buf, errors
 
 
-def make_say(cfg: VoiceModeConfig, text_channel_id: int, text: str, voice_id: str):
-    """One-shot speak: presence gate, then TTS-stream and VC-join in parallel,
-    playing chunks as they arrive. Single process, no intermediate mp3 file."""
+def make_say(cfg: VoiceModeConfig, text_channel_id: int, text: str, voice: str):
+    """One-shot speak: presence gate, then synthesis and VC-join in parallel.
+    Single process, no intermediate mp3 file."""
     async def say(client: discord.Client) -> dict:
         vc, err = _resolve_vc(client, cfg, text_channel_id)
         if err:
@@ -286,16 +257,16 @@ def make_say(cfg: VoiceModeConfig, text_channel_id: int, text: str, voice_id: st
         # Lock is acquired around connect/play/disconnect only, so a call
         # queued behind another's lock still has its TTS ready by the time
         # it gets in rather than waiting twice.
-        tts_thread, buf = _start_tts_stream(text, voice_id)
+        tts_thread, buf, errors = _start_tts_stream(text, voice)
         with _vc_lock(vc.id):
             voice = await vc.connect()
             try:
                 await asyncio.get_running_loop().run_in_executor(None, tts_thread.join, 25)
                 if buf.tell() == 0:
-                    return {"ok": False, "error": "tts synthesis returned no audio"}
+                    return {"ok": False, "error": errors[0] if errors else "tts synthesis returned no audio"}
                 buf.seek(0)
-                # Tempo at decode time — pitch-preserving, identical to speak.py's
-                # old atempo pass but free (ffmpeg is already decoding for playback)
+                # Tempo at decode time — pitch-preserving, the same atempo pass
+                # speak.py applies, free because ffmpeg is already decoding
                 speed = float(os.getenv("TTS_SPEED", "1.05"))
                 opts = f"-filter:a atempo={speed}" if speed != 1.0 else None
                 voice.play(discord.FFmpegPCMAudio(buf, pipe=True, options=opts))
@@ -316,11 +287,11 @@ def main() -> int:
     p_play = sub.add_parser("play", help="Play an mp3 in the voice channel paired with a text channel")
     p_play.add_argument("text_channel_id", type=int)
     p_play.add_argument("mp3_path")
-    p_say = sub.add_parser("say", help="Synthesize and play text in one shot (streaming TTS, no mp3 file)")
+    p_say = sub.add_parser("say", help="Synthesize and play text in one shot (no mp3 file)")
     p_say.add_argument("text_channel_id", type=int)
     p_say.add_argument("text")
-    p_say.add_argument("--voice", default=os.getenv("TTS_VOICE_ID", ""),
-                       help="ElevenLabs voice ID (default: TTS_VOICE_ID from .env)")
+    p_say.add_argument("--voice", default=os.getenv("TTS_VOICE", "puck"),
+                       help="Gemini voice name (default: TTS_VOICE from .env, else puck)")
     args = parser.parse_args()
 
     cfg = None
@@ -356,11 +327,8 @@ def main() -> int:
         if args.cmd == "check":
             action = make_check(cfg, args.text_channel_id)
         elif args.cmd == "say":
-            if not args.voice:
-                _emit({"ok": False, "error": "no voice id — pass --voice or set TTS_VOICE_ID in .env"})
-                return 1
-            if not os.getenv("ELEVENLABS_API_KEY"):
-                _emit({"ok": False, "error": "ELEVENLABS_API_KEY not set in .env"})
+            if not os.getenv("GEMINI_API_KEY"):
+                _emit({"ok": False, "error": "GEMINI_API_KEY not set in .env"})
                 return 1
             action = make_say(cfg, args.text_channel_id, args.text, args.voice)
         else:
