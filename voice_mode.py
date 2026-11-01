@@ -218,8 +218,7 @@ def vc_tts_request(text: str, voice_id: str, api_key: str) -> tuple:
 
     Pure so it's testable. Default model is v3: Flash/Turbo cut seconds of
     synthesis time but render a generic voice instead of the assigned one
-    (A/B'd live 2026-06-11 — Lao Dao lost his Beijing accent entirely on
-    Flash). Since the clip downloads in parallel with the voice handshake,
+    (in an A/B test, an accented voice lost its accent entirely on Flash). Since the clip downloads in parallel with the voice handshake,
     v3's slower render mostly hides behind the connect anyway.
 
     The payload mirrors speak.py's known-good settings exactly — no `speed`
