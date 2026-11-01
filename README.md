@@ -1,18 +1,26 @@
 # tts-stt
 
-Lightweight text-to-speech and speech-to-text CLI utilities. `speak.py` wraps ElevenLabs for natural voice synthesis; `listen.py` transcribes with a resident Whisper server when one answers and falls back to the local `whisper` CLI. Designed as plug-and-play helpers other tools can shell out to.
+Two small command-line tools. `speak.py` turns text into an mp3 with ElevenLabs. `listen.py` turns an audio file into text with Whisper. Each prints its result on stdout, so another program can call it and capture the output. A few more scripts play audio in a Discord voice channel.
 
-## Scripts
+```bash
+$ python speak.py "Hello there"
+/home/alice/tts-stt/output/tmpk3j9x2q1.mp3
 
-| Script | Purpose |
-|--------|---------|
-| `speak.py` | Text → ElevenLabs → mp3 file. Prints output path to stdout. |
-| `listen.py` | Audio file → Whisper → transcript. Prints text to stdout. |
-| `voice_play.py` | Play an existing mp3 in the Discord voice channel that `DISCORD_USER_ID` is in. Needs `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID` and `DISCORD_USER_ID`. |
-| `list_voices.py` | List available ElevenLabs voices for the account. |
-| `voice_mode.py` | Discord voice-mode routing — pairs a text channel with a voice channel, checks whether an allowlisted human is present, and plays TTS audio there. See below. |
+$ python listen.py clip.ogg
+Hello there.
+```
+
+| Script | What it does |
+|---|---|
+| `speak.py` | Text to an mp3 in `output/`. Prints the path. |
+| `listen.py` | Audio file to a transcript. Prints the text. |
+| `list_voices.py` | Lists the voices on your ElevenLabs account. Takes an optional keyword to filter by. |
+| `voice_play.py` | Plays an mp3 in the voice channel a chosen Discord user is in. |
+| `voice_mode.py` | Pairs text channels with voice channels and speaks into them when an allowed person is there. |
 
 ## Setup
+
+You need Python 3.10 or newer, an ElevenLabs API key, and `ffmpeg` on the `PATH`. `speak.py` uses ffmpeg to change the tempo, and the Discord scripts use it to play audio.
 
 ```bash
 python3 -m venv venv
@@ -21,60 +29,37 @@ pip install -r requirements.txt
 cp env.example .env   # then fill in ELEVENLABS_API_KEY
 ```
 
-`listen.py` first sends the file to a resident faster-whisper server at
-`STT_SERVICE_URL` (default `http://127.0.0.1:8771`). When none answers, it runs
-the `whisper` CLI, which must then be on `PATH` (set `STT_SERVICE_URL=` to
-always use the CLI):
-- Mac: `brew install openai-whisper`
-- Linux: `pip3 install openai-whisper`
+`listen.py` also needs a transcriber: a running [whisper-service](https://github.com/jeffbai996/whisper-service), or the `whisper` command (`brew install openai-whisper` on a Mac, `pip3 install openai-whisper` on Linux).
 
 ## Usage
 
 ```bash
-python speak.py "Hello there"
 python speak.py "Some text" --voice <voice_id> --model <model_id>
-
 python listen.py /path/to/audio.ogg --model base --language en
-
+python list_voices.py scottish
 python voice_play.py /path/to/file.mp3 --user-id <discord_user_id>
 ```
 
-## Configuration
+By default `speak.py` uses a Scottish voice and puts `[Scottish accent]` in front of English text, so set `TTS_VOICE_ID` and `TTS_ACCENT_TAG` for a voice of your own. An empty tag turns it off. Text that is more than 30% Chinese gets no tag, and uses `TTS_VOICE_ID_ZH` if that is set.
 
-All settings live in `.env` (see `env.example` for the full list). Per-instance voice config is the main knob — give each agent/bot its own voice by setting `TTS_VOICE_ID`, `TTS_ACCENT_TAG`, and `STT_LANGUAGE` in that instance's `.env`.
+`listen.py` tries a resident whisper server first, because loading a model costs seconds on every clip and a running server has already paid that. It sends the server the path of the file, not the audio, so the server must be on the same machine. If nothing answers, it runs the `whisper` command. A server that is down costs time but never a transcript. Set `STT_SERVICE_URL=` to nothing to always use the command. `--model` only affects the command, which writes into `transcripts/` and cleans up after each run.
 
-Key env vars:
-- `ELEVENLABS_API_KEY` — required for TTS
-- `TTS_VOICE_ID`, `TTS_MODEL`, `TTS_ACCENT_TAG`, `TTS_SPEED` — voice tuning
-- `STT_MODEL`, `STT_LANGUAGE`, `STT_OUTPUT_DIR` — whisper tuning
+## Discord voice
 
-Also read, and not listed in `env.example`:
-- `TTS_VOICE_ID_ZH` — voice used when the text is mostly Chinese
-- `TTS_STABILITY` (0.35), `TTS_SIMILARITY` (0.85), `TTS_STYLE` (0.60) — ElevenLabs voice settings
-- `STT_SERVICE_URL` (`http://127.0.0.1:8771`), `STT_SERVICE_TIMEOUT` (300) — the Whisper server
-- `VOICE_MODE_TIMEOUT_S` (30) — voice-mode connect and action limit
-- `TTS_MODEL_VC` (`eleven_v3`) — TTS model for `voice_mode.py say`
-- `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, `DISCORD_USER_ID` — `voice_play.py`
+`voice_play.py` logs in as a bot, finds the voice channel that `DISCORD_USER_ID` is in on the `DISCORD_GUILD_ID` server, plays the file and leaves. It also needs `DISCORD_BOT_TOKEN`.
 
-## Output
-
-- TTS mp3s land in `output/` (gitignored)
-- Whisper intermediates land in `transcripts/` (gitignored, cleaned up per run)
-
-## Voice-mode routing
-
-`voice_mode.py` lets a text-only Discord bot speak into a paired voice channel — pair a text channel with a voice channel, gate on an allowlisted human actually being present, then play or synthesize audio there.
+`voice_mode.py` lets a text-only bot speak. You pair a text channel with a voice channel and list the people whose presence allows it. The bot speaks only when one of them is in the voice channel.
 
 ```bash
-python voice_mode.py channels                        # list guilds + voice channels
-python voice_mode.py check <text_channel_id>          # is voice mode active for this text channel?
-python voice_mode.py play <text_channel_id> <mp3>     # verify presence + join paired VC + play + leave
-python voice_mode.py say <text_channel_id> "text"     # streaming TTS piped straight to the VC, no mp3 file
+python voice_mode.py channels                        # list servers and their voice channels
+python voice_mode.py check <text_channel_id>          # is voice mode active for this channel?
+python voice_mode.py play <text_channel_id> <mp3>     # join the paired channel, play, leave
+python voice_mode.py say <text_channel_id> "text"     # synthesize and play, with no mp3 file
 ```
 
-`check`/`play` print a single JSON object on stdout. `play` and `say` re-verify the allowlisted user is present in the same gateway session right before joining, so a stale `check` can't make the bot barge into an empty channel.
+Every command prints one JSON object. `play` and `say` check who is in the channel again just before they join, so an old `check` cannot send the bot into an empty room. Discord allows a bot one voice connection per server, and a second would cut the first off mid-sentence, so calls for the same channel take a file lock and wait their turn. `say` downloads the audio while the bot connects and plays it from memory once the download finishes, because a live stream stuttered whenever a chunk came late. It needs `TTS_VOICE_ID` in `.env`, or `--voice`.
 
-Config is a local, gitignored JSON file: `VOICE_MODE_CONFIG` if set, else `$CLAUDE_CONFIG_DIR/voice_mode.json` if it exists, else `voice_mode.json` next to the script:
+The config is a local JSON file, gitignored:
 
 ```json
 {
@@ -83,10 +68,33 @@ Config is a local, gitignored JSON file: `VOICE_MODE_CONFIG` if set, else `$CLAU
 }
 ```
 
-The bot token comes from `DISCORD_BOT_TOKEN` in `.env`, or from an env-format file named by a `token_file` key in the config.
+It is read from `VOICE_MODE_CONFIG` if that is set, then from `$CLAUDE_CONFIG_DIR/voice_mode.json` if that file exists, then from `voice_mode.json` next to the script. Several bots can share one checkout this way and each keep its own pairing. `"enabled": false` makes `check`, `play` and `say` answer that voice mode is off, without connecting. `"token_file"` names an env-format file holding `DISCORD_BOT_TOKEN`, so the token need not be copied into `.env`. The script uses `fcntl`, so it runs on Linux and macOS only.
+
+## Configuration
+
+Settings live in `.env`, and `env.example` lists the common ones. Each instance can have its own `.env`, and so its own voice.
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `ELEVENLABS_API_KEY` | none | Required for speech |
+| `TTS_VOICE_ID`, `TTS_VOICE_ID_ZH` | a Scottish voice, none | The voice, and the one for mostly Chinese text |
+| `TTS_MODEL`, `TTS_MODEL_VC` | `eleven_v3` | The model for `speak.py`, and for `voice_mode.py say` |
+| `TTS_ACCENT_TAG` | `[Scottish accent]` | Added in front of English text |
+| `TTS_SPEED` | `1.05` | Tempo, applied with ffmpeg |
+| `TTS_STABILITY`, `TTS_SIMILARITY`, `TTS_STYLE` | `0.35`, `0.85`, `0.60` | ElevenLabs voice settings |
+| `STT_MODEL`, `STT_LANGUAGE` | `base`, `en` | Whisper model and language code |
+| `STT_OUTPUT_DIR` | `transcripts/` | Scratch folder for the `whisper` command |
+| `STT_SERVICE_URL`, `STT_SERVICE_TIMEOUT` | `http://127.0.0.1:8771`, `300` | The resident server, and seconds to wait for it |
+| `VOICE_MODE_TIMEOUT_S` | `30` | Time limit on a Discord connection and its action |
 
 ## Tests
 
 ```bash
-python -m pytest -m "not slow"   # slow tests call the real whisper CLI
+ELEVENLABS_API_KEY=test python -m pytest -m "not slow"
 ```
+
+`speak.py` refuses to load without a key, so tests need one set, but any value will do. The slow test runs the real `whisper` command.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
